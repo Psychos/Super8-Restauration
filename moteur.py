@@ -90,7 +90,9 @@ def options_depuis(d):
 
 
 def _ffmpeg():
-    return "ffmpeg"
+    """Version installee avec le logiciel (dossier voisin), sinon celle du systeme."""
+    local = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "ffmpeg", "ffmpeg.exe")
+    return local if os.path.exists(local) else "ffmpeg"
 
 
 _SANS_FENETRE = getattr(subprocess, "CREATE_NO_WINDOW", 0)

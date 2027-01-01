@@ -8,3 +8,4 @@ tests/
 *.png
 # anciennes versions gardées à la main (l'historique git les remplace)
 *_backup.py
+installeur/sortie/
