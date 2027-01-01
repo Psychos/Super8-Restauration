@@ -13,7 +13,8 @@ class Installeur
 {
     const string VERSION = "1.0";
     const string UV = "https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-pc-windows-msvc.zip";
-    const string FFMPEG = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip";
+    const string FFMPEG = "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip";
+    const string FFMPEG_SHA256 = "b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd";
 
     static string Racine, App, Env;
 
@@ -52,7 +53,7 @@ class Installeur
             Etape("1/4  Outil d'installation");
             string dossierUv = Path.Combine(Racine, "uv");
             string uv = Path.Combine(dossierUv, "uv.exe");
-            if (!File.Exists(uv)) Extraire(UV, dossierUv, "uv.exe");
+            if (!File.Exists(uv)) Extraire(UV, dossierUv, "uv.exe", null);
 
             Etape("2/4  Python");
             string python = Path.Combine(Env, @"Scripts\python.exe");
@@ -64,7 +65,7 @@ class Installeur
 
             Etape("4/4  ffmpeg (lecture et écriture des vidéos)");
             string ff = Path.Combine(Racine, "ffmpeg");
-            if (!File.Exists(Path.Combine(ff, "ffmpeg.exe"))) Extraire(FFMPEG, ff, "ffmpeg.exe");
+            if (!File.Exists(Path.Combine(ff, "ffmpeg.exe"))) Extraire(FFMPEG, ff, "ffmpeg.exe", FFMPEG_SHA256);
 
             Raccourci();
             File.WriteAllText(marque, DateTime.Now.ToString("s"));
@@ -99,16 +100,36 @@ class Installeur
             }
     }
 
-    // Télécharge une archive zip et en sort « utile » (+ les autres fichiers du même dossier)
-    static void Extraire(string url, string dossier, string utile)
+    // Télécharge une archive zip (empreinte contrôlée si elle est connue) et en sort le fichier « utile »
+    static void Extraire(string url, string dossier, string utile, string sha256)
     {
         string tmp = Path.Combine(Racine, "telechargement.zip");
-        using (var w = new WebClient())
+        Console.WriteLine(url);
+        var q = (HttpWebRequest)WebRequest.Create(url);
+        q.UserAgent = "RestaurationSuper8";
+        q.ReadWriteTimeout = 60000;
+        using (WebResponse rep = q.GetResponse())
+        using (Stream src = rep.GetResponseStream())
+        using (FileStream dst = File.Create(tmp))
         {
-            w.Headers.Add("User-Agent", "RestaurationSuper8");
-            Console.WriteLine(url);
-            w.DownloadFile(url, tmp);
+            long total = rep.ContentLength, fait = 0;
+            var bloc = new byte[1 << 17];
+            int n; int dernier = -1;
+            while ((n = src.Read(bloc, 0, bloc.Length)) > 0)
+            {
+                dst.Write(bloc, 0, n);
+                fait += n;
+                int pc = total > 0 ? (int)(fait * 100 / total) : 0;
+                if (pc != dernier) { dernier = pc; Console.Write("\r   " + pc + " %  (" + fait / 1000000 + " Mo)   "); }
+            }
+            Console.WriteLine();
+            if (total > 0 && fait != total) throw new Exception("Téléchargement incomplet.");
         }
+        if (sha256 != null)
+            using (var h = System.Security.Cryptography.SHA256.Create())
+            using (FileStream f = File.OpenRead(tmp))
+                if (BitConverter.ToString(h.ComputeHash(f)).Replace("-", "").ToLowerInvariant() != sha256)
+                    throw new Exception("Le fichier téléchargé n'est pas celui attendu.");
         Directory.CreateDirectory(dossier);
         using (ZipArchive z = ZipFile.OpenRead(tmp))
             foreach (ZipArchiveEntry e in z.Entries)
