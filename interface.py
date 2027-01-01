@@ -18,6 +18,7 @@ from tkinter import filedialog, messagebox, ttk
 
 from PIL import Image, ImageTk
 
+import envoi
 import moteur
 
 try:   # glisser-deposer des fichiers depuis l'Explorateur
@@ -61,6 +62,17 @@ journal = moteur.journal
 
 def sortie_de(src):
     return os.path.splitext(src)[0] + " - Restauré.mp4"
+
+
+def restaure_de(src):
+    """Le film restaure le plus recent : a cote de l'original ou range dans un sous-dossier."""
+    dossier, nom = os.path.split(sortie_de(src))
+    try:
+        lieux = [dossier] + [e.path for e in os.scandir(dossier) if e.is_dir()]
+    except OSError:
+        return None
+    fs = [f for d in lieux if os.path.isfile(f := os.path.join(d, nom))]
+    return max(fs, key=os.path.getmtime) if fs else None
 
 
 def mmss(t):
@@ -124,6 +136,7 @@ class Fenetre(_Racine):
         self.opts_liste = None
         self.t_pause = None
         self.estim = None          # (temps de depart, avancement de depart)
+        self.etape = None
         self._apercu_job = None
         self._miniature = None
 
@@ -159,7 +172,11 @@ class Fenetre(_Racine):
         self.b_planche = ttk.Button(f, text="Planche des scènes", command=lambda: self.analyse_puis("planche"))
         self.b_planche.grid(row=4, column=1, sticky="we", **pad)
         self.info = ttk.Label(f, text="", foreground="#555")
-        self.info.grid(row=5, column=0, columnspan=2, sticky="w", **pad)
+        self.site = envoi.config()     # serveur personnel (facultatif) : sinon pas de bouton
+        self.info.grid(row=5, column=0, columnspan=1 if self.site else 2, sticky="w", **pad)
+        self.b_envoi = ttk.Button(f, text="Envoyer sur le site…", command=self.envoyer)
+        if self.site:
+            self.b_envoi.grid(row=5, column=1, sticky="we", **pad)
 
         # --- options
         opts = ttk.LabelFrame(f, text="Options", padding=8)
@@ -197,7 +214,7 @@ class Fenetre(_Racine):
         ap = ttk.LabelFrame(f, text="Aperçu", padding=8)
         ap.grid(row=7, column=0, columnspan=2, sticky="we", pady=6)
         self.vue = ttk.Label(ap, text="(choisis un film dans la liste)", width=40, anchor="center")
-        self.vue.grid(row=0, column=0, rowspan=3, padx=6)
+        self.vue.grid(row=0, column=0, rowspan=4, padx=6)
         self.pos = tk.DoubleVar(value=0)
         self.curseur = ttk.Scale(ap, from_=0, to=1, variable=self.pos, length=300,
                                  command=lambda v: self.deplacer())
@@ -206,6 +223,7 @@ class Fenetre(_Racine):
         self.pos_txt.grid(row=1, column=1, padx=8)
         self.b_apercu = ttk.Button(ap, text="Aperçu 10 s ici (avant / après)", command=self.apercu)
         self.b_apercu.grid(row=2, column=1, padx=8, pady=4)
+        ttk.Button(ap, text="Extraire une photo…", command=self.photo).grid(row=3, column=1, padx=8, pady=(0, 4))
 
         # --- actions
         b = ttk.Frame(f)
@@ -302,7 +320,7 @@ class Fenetre(_Racine):
                     [os.path.join(p, n) for n in noms if n.lower().endswith(VIDEOS)], True)
                 continue
             n = os.path.basename(p)
-            if not os.path.isfile(p) or " - Restauré" in n or " - Aperçu" in n:
+            if not os.path.isfile(p) or any(x in n for x in (" - Restauré", " - Aperçu", " - Léger")):
                 continue
             it = self.film(p)
             if it is None:
@@ -457,6 +475,59 @@ class Fenetre(_Racine):
         self.travail = threading.Thread(target=tache, daemon=True)
         self.travail.start()
 
+    def photo(self):
+        src = self.choisi()
+        if src:
+            opt = self.options()
+            opt.teintes = sorted(moteur.lire_teintes(src).items()) or None
+            FenetrePhoto(self, src, float(self.pos.get()), opt)
+
+    # ------------------------------------------------------------------ envoi sur le site
+    def envoyer(self):
+        src = self.choisi()
+        if not src or self.occupe():
+            return
+        film = restaure_de(src)
+        if not film:
+            messagebox.showinfo("Envoyer", "Ce film n'a pas encore de version restaurée.")
+            return
+        leger = "" if os.path.exists(envoi.nom_leger(film)) else \
+            "\nUne version allégée sera d'abord fabriquée (quelques minutes)."
+        if not messagebox.askyesno(
+                "Envoyer sur le site", f"Envoyer « {os.path.basename(film)} » "
+                f"({os.path.getsize(film) / 1e9:.1f} Go), ses planches et ses scènes ?{leger}\n\n"
+                "S'il est déjà sur le site, il sera remplacé."):
+            return
+        self.debut_travail()
+        self.etat.config(text="Préparation de l'envoi…")
+
+        def tache():
+            rester_eveille(True)
+            try:
+                envoi.envoyer(film, self.site, self.progres)
+                journal(f"Envoyé : {film}")
+                self.msgs.put(("envoi_fini", film))
+            except Annule:
+                self.msgs.put(("envoi_arrete",))
+            except Exception as e:
+                journal(f"Envoi de {film} : {traceback.format_exc()}")
+                self.msgs.put(("erreur", str(e)))
+            finally:
+                rester_eveille(False)
+
+        self.travail = threading.Thread(target=tache, daemon=True)
+        self.travail.start()
+
+    def _m_envoi_fini(self, film):
+        self.fin_travail()
+        self.barre["value"] = 1.0
+        self.etat.config(text=f"Envoyé sur le site : {os.path.basename(film)}")
+
+    def _m_envoi_arrete(self):
+        self.fin_travail()
+        self.barre["value"] = 0
+        self.etat.config(text="Envoi arrêté. Il reprendra où il en était.")
+
     # ------------------------------------------------------------------ teintes / planche
     def analyse_puis(self, quoi):
         src = self.choisi()
@@ -505,12 +576,14 @@ class Fenetre(_Racine):
         self.b_stop.config(state="normal")
         self.b_go.config(state="disabled")
         self.b_apercu.config(state="disabled")
+        self.b_envoi.config(state="disabled")
 
     def fin_travail(self):
         self.b_pause.config(state="disabled", text="Pause")
         self.b_stop.config(state="disabled")
         self.b_go.config(state="normal")
         self.b_apercu.config(state="normal")
+        self.b_envoi.config(state="normal")
         self.verrouiller(False)
         self.pause = False
 
@@ -602,7 +675,7 @@ class Fenetre(_Racine):
 
     def quitter(self):
         if self.occupe():
-            if not messagebox.askyesno("Quitter", "Une restauration est en cours.\n"
+            if not messagebox.askyesno("Quitter", "Un travail est en cours.\n"
                                        "L'arrêter et quitter ? Elle pourra reprendre plus tard, "
                                        "là où elle s'est arrêtée."):
                 return
@@ -690,8 +763,9 @@ class Fenetre(_Racine):
             if cours is not None:
                 prefixe = f"Film {cours + 1}/{n_tot} — "
         txt = f"{prefixe}{etape} : {x * 100:.0f} %"
-        if etape == "Restauration":
-            if self.estim is None:
+        if etape in ("Restauration", "Version allégée", "Envoi"):
+            if self.estim is None or self.etape != etape:
+                self.etape = etape
                 self.estim = (time.time(), x)
             t0, x0 = self.estim
             if x - x0 > 0.01:
@@ -758,9 +832,80 @@ class Fenetre(_Racine):
         except OSError:
             pass
 
+    def _m_photo(self, fen, sortie, erreur):
+        if fen.winfo_exists():
+            fen.b_ok.config(state="normal")
+            fen.etat.config(text=f"Enregistrée : {os.path.basename(sortie)}" if sortie else "Erreur : " + erreur[:90])
+        if sortie:
+            try:
+                os.startfile(sortie)
+            except OSError:
+                pass
+
     def _m_teintes(self, src, an, opt):
         self._fin_analyse()
         FenetreTeintes(self, src, an, opt)
+
+
+class FenetrePhoto(tk.Toplevel):
+    """Choisir une image au plus juste, puis en tirer une photo sans grain."""
+
+    def __init__(self, parent, src, t, opt):
+        super().__init__(parent)
+        import cv2
+        self.title("Photo — " + os.path.basename(src))
+        self.resizable(False, False)
+        self.src, self.opt, self.cap = src, opt, cv2.VideoCapture(src)
+        self.fps, self.n, _, _ = moteur.infos(src)
+        self.i, self.img = int(round(t * self.fps)), None
+        self.vue = ttk.Label(self)
+        self.vue.pack(padx=10, pady=(10, 4))
+        b = ttk.Frame(self, padding=8)
+        b.pack()
+        s = int(round(self.fps))
+        for k, (txt, d) in enumerate((("◀◀ 1 s", -s), ("◀ 1 image", -1), ("1 image ▶", 1), ("1 s ▶▶", s))):
+            ttk.Button(b, text=txt, command=lambda d=d: self.aller(d)).grid(row=0, column=k, padx=4)
+        self.b_ok = ttk.Button(b, text="Extraire cette photo", command=self.extraire)
+        self.b_ok.grid(row=0, column=4, padx=(24, 4))
+        self.etat = ttk.Label(self, text="Choisis l'image la plus nette (flèches gauche et droite).")
+        self.etat.pack(pady=(0, 10))
+        self.bind("<Left>", lambda e: self.aller(-1))
+        self.bind("<Right>", lambda e: self.aller(1))
+        self.bind("<Destroy>", lambda e: self.cap.release() if e.widget is self else None)
+        self.transient(parent)
+        self.focus_set()
+        self.aller(0)
+
+    def aller(self, d):
+        import cv2
+        i = max(0, min(self.n - 1, self.i + d))
+        if d != 1 or i != self.i + 1:          # image suivante : lecture directe, sinon on se place
+            self.cap.set(cv2.CAP_PROP_POS_FRAMES, i)
+        ok, f = self.cap.read()
+        if not ok:
+            return
+        self.i = i
+        self.img = photo(cv2.resize(f, (800, int(f.shape[0] * 800 / f.shape[1])), interpolation=cv2.INTER_AREA))
+        self.vue.config(image=self.img)
+
+    def extraire(self):
+        import photo as ph
+        i, s = self.i, self.i / self.fps
+        sortie = moteur.nom_libre(f"{os.path.splitext(self.src)[0]} - Photo {int(s // 60)}min"
+                                  f"{int(s % 60):02d}s{i % int(round(self.fps)):02d}.jpg")
+        self.b_ok.config(state="disabled")
+        self.etat.config(text="Extraction…")
+        msgs = self.master.msgs
+
+        def tache():
+            try:
+                ph.extraire(self.src, i, sortie, self.opt)
+                msgs.put(("photo", self, sortie, None))
+            except Exception as e:
+                journal(f"Photo de {self.src} : {traceback.format_exc()}")
+                msgs.put(("photo", self, None, str(e)))
+
+        threading.Thread(target=tache, daemon=True).start()
 
 
 class FenetreTeintes(tk.Toplevel):
