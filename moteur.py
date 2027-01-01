@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import pickle
+import queue
 import re
 import shutil
 import subprocess
@@ -23,6 +24,7 @@ import tempfile
 import threading
 import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, fields, replace
 
 import cv2
@@ -595,7 +597,7 @@ class Nettoyeur:
         import calc
         self.calc = calc
         self.niveau = niveau
-        self.dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
+        self._local = threading.local()    # un calculateur de flot par fil d'execution
         # fenetre longue : jusqu'a RAYON images de chaque cote (rayon reduit en Doux)
         self.rayon = (2, RAYON, RAYON)[niveau]
         self.long = (0.6, 1.0, 1.0)[niveau]
@@ -605,24 +607,30 @@ class Nettoyeur:
         self.grain = (0.6, 0.85, 1.0)[niveau]
         self.tol = (5.0, 7.0, 9.0)[niveau]   # ecart lisse toléré avant de baisser le poids
 
-    def _aligner(self, cur_small, voisin, voisin_small):
-        """Recale l'image voisine sur l'image courante (flot DIS a mi-resolution, calcul sur la carte)."""
-        flot = self.dis.calc(cur_small, voisin_small, None)
-        return self.calc.lancer("aligner", voisin=voisin, flot=flot.transpose(2, 0, 1)[None])
-
     @staticmethod
-    def _petit(img):
+    def petit(img):
         g = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
         return cv2.resize(g, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
 
-    def traiter(self, prev, cur, nxt, loin=()):
-        """loin : [(distance, image)] des images a 2..rayon de la courante (meme scene)."""
-        if prev is None and nxt is None and not loin:
+    def flot(self, cur_small, voisin_small):
+        """Flot DIS a mi-resolution (processeur). Les petites images sont des taches en cours."""
+        dis = getattr(self._local, "dis", None)
+        if dis is None:
+            dis = self._local.dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
+        return dis.calc(cur_small.result(), voisin_small.result(), None)
+
+    def _aligner(self, voisin, flot):
+        """Recale l'image voisine sur l'image courante (calcul sur la carte)."""
+        return self.calc.lancer("aligner", voisin=voisin, flot=flot.result().transpose(2, 0, 1)[None])
+
+    def traiter(self, cur, proches, loin):
+        """proches : [(image, flot)] avant/apres ; loin : [(distance, image, flot)] de 2 a rayon
+        (meme scene). La chroma reste a lisser (finition)."""
+        if not proches and not loin:
             return cur
         calc = self.calc
-        cs = self._petit(cur)
         c = calc.lancer("plan", img=cur)
-        vs = [self._aligner(cs, v, self._petit(v)) for v in (prev, nxt) if v is not None]
+        vs = [self._aligner(v, f) for v, f in proches]
         if len(vs) == 2:
             p, q = vs
             # tache = la meme zone differe beaucoup de l'image d'avant ET d'apres,
@@ -653,12 +661,14 @@ class Nettoyeur:
         c = moyenne(c, [(v, self.grain, 1e9) for v in vs])
         # 2e passe : fenetre longue (jusqu'a 9 images), les lointaines comptent moins ;
         # un ecart local fort (poussiere sur la voisine) est ignore
-        vl = [(dist, self._aligner(cs, v, self._petit(v)))
-              for dist, v in loin if v is not None and dist <= self.rayon]
+        vl = [(dist, self._aligner(v, f)) for dist, v, f in loin]
         if vl or vs:
             c = moyenne(c, [(v, (1.0 if dist <= 2 else 0.7) * self.long, 40)
                             for dist, v in [(1, v) for v in vs] + vl])
-        out = calc.lancer("octets", c=c).numpy()
+        return calc.lancer("octets", c=c).numpy()
+
+    @staticmethod
+    def finition(out):
         # chroma lissee en suivant les contours de la luminance (la couleur du film
         # est plus granuleuse que sa luminance) ; la luminance n'est pas touchee
         lab = cv2.cvtColor(out, cv2.COLOR_BGR2LAB)
@@ -1005,21 +1015,90 @@ def restaurer(path, sortie, opt: Options, progres=None, avant_apres=False):
     return sortie
 
 
-def _rendre_tout(path, an, opt, g, P, ws, hs, sortie_v, teinte, progres, avant_apres, fps_src, fps_out):
-    """Rend les images gardees a partir de la position P (0 = debut)."""
-    N = len(g)
-    cp = _coupes_gardees(an, g)
-    net = Nettoyeur(NETTOYAGE[opt.nettoyage])
-    interp = Interpolateur(fps_src, fps_out, ws, hs) if fps_out > fps_src else None
-    # Avec le 60 i/s, la sortie autour de P depend de l'image P-1 : on la rend aussi
-    # (ses images de sortie appartiennent au morceau precedent et sont jetees).
-    s = max(P - 1, 0) if interp else P
-    if interp:
-        interp.caler(s)
-    R = net.rayon
+class _Avance:
+    """Execute un generateur dans un autre fil, avec quelques elements d'avance."""
+    _FIN = object()
+
+    def __init__(self, gen, avance):
+        self.file = queue.Queue(avance)
+        self.stop = threading.Event()
+        self.fil = threading.Thread(target=self._tourner, args=(gen,), daemon=True)
+        self.fil.start()
+
+    def _poser(self, x):
+        while not self.stop.is_set():
+            try:
+                self.file.put(x, timeout=0.2)
+                return True
+            except queue.Full:
+                pass
+        return False
+
+    def _tourner(self, gen):
+        fin = (self._FIN, None)
+        try:
+            for x in gen:
+                if not self._poser((None, x)):
+                    break
+        except BaseException as e:
+            fin = (self._FIN, e)
+        finally:
+            gen.close()
+        self._poser(fin)
+
+    def __iter__(self):
+        while True:
+            fin, x = self.file.get()
+            if fin is self._FIN:
+                if x is not None:
+                    raise x
+                return
+            yield x
+
+    def fermer(self):
+        self.stop.set()
+        self.fil.join()
+
+
+class _Ecriture:
+    """Envoie les images a l'encodeur dans un autre fil (la carte n'attend pas l'encodage)."""
+
+    def __init__(self, sortie_v, avance=6):
+        self.sortie_v = sortie_v
+        self.file = queue.Queue(avance)
+        self.erreur = None
+        self.abandon = False
+        self.fil = threading.Thread(target=self._tourner, daemon=True)
+        self.fil.start()
+
+    def _tourner(self):
+        while (x := self.file.get()) is not None:
+            if self.erreur is None and not self.abandon:      # sinon on vide la file
+                try:
+                    self.sortie_v.ecrire(*x)
+                except BaseException as e:
+                    self.erreur = e
+
+    def ecrire(self, img, q):
+        if self.erreur is not None:
+            raise self.erreur
+        self.file.put((img, q))
+
+    def fermer(self, abandon=False):
+        self.abandon = self.abandon or abandon
+        self.file.put(None)
+        self.fil.join()
+        if self.erreur is not None and not abandon:
+            raise self.erreur
+
+
+def _fenetres(path, an, g, cp, s, net, pool):
+    """Lecture du film : pour chaque position q a partir de s, l'image, ses voisines
+    (jamais a travers une coupe) et leurs flots, calcules d'avance par le processeur."""
+    N, R = len(g), net.rayon
     lu = max(s - R, 0)
     lecteur = _lire_gardees(path, an.offset, g, lu)
-    cache = {}
+    cache = {}          # position -> (image, petite image)
     epuise = False
 
     def obtenir(q):
@@ -1029,44 +1108,73 @@ def _rendre_tout(path, an, opt, g, P, ws, hs, sortie_v, teinte, progres, avant_a
         while q not in cache and not epuise:
             try:
                 pq, f = next(lecteur)
-                cache[pq] = f
+                cache[pq] = f, pool.submit(net.petit, f)
             except StopIteration:
                 epuise = True
         return cache.get(q)
 
+    try:
+        for q in range(s, N):
+            cur = obtenir(q)
+            if cur is None:
+                if q < N - 5:        # sinon on livrerait un film incomplet sans prevenir
+                    raise RuntimeError(f"La lecture de la vidéo s'est arrêtée à l'image {q} sur {N}.")
+                break
+            # fenetre de 2R+1 images (q in cp : coupe entre q-1 et q)
+            avant, apres = [], []
+            for d in range(1, R + 1):
+                if (q - d + 1) in cp:
+                    break
+                avant.append((d, obtenir(q - d)))
+            for d in range(1, R + 1):
+                if (q + d) in cp:
+                    break
+                apres.append((d, obtenir(q + d)))
+            voisines = [(d, v[0], pool.submit(net.flot, cur[1], v[1]))
+                        for d, v in avant + apres if v is not None]
+            yield (q, cur[0], [(v, f) for d, v, f in voisines if d == 1],
+                   [(d, v, f) for d, v, f in voisines if d > 1])
+            for k in [k for k in cache if k < q - R]:
+                del cache[k]
+    finally:
+        lecteur.close()
+
+
+def _rendre_tout(path, an, opt, g, P, ws, hs, sortie_v, teinte, progres, avant_apres, fps_src, fps_out):
+    """Rend les images gardees a partir de la position P (0 = debut).
+
+    Les etapes avancent en meme temps, chacune sur une image differente : lecture et flots
+    (processeur), puis nettoyage et 60 i/s (carte, toujours depuis CE fil), couleurs et cadrage
+    (processeur), encodage. L'ordre et les calculs sont ceux d'un rendu image par image."""
+    N = len(g)
+    cp = _coupes_gardees(an, g)
+    net = Nettoyeur(NETTOYAGE[opt.nettoyage])
+    interp = Interpolateur(fps_src, fps_out, ws, hs) if fps_out > fps_src else None
+    # Avec le 60 i/s, la sortie autour de P depend de l'image P-1 : on la rend aussi
+    # (ses images de sortie appartiennent au morceau precedent et sont jetees).
+    s = max(P - 1, 0) if interp else P
+    if interp:
+        interp.caler(s)
     originaux = {}
+
+    def finir_image(brut, seul, cur, q):
+        i = int(g[q])
+        f = brut if seul else net.finition(brut)
+        f = rendre_image(f, i, an, opt, ws, hs, int(teinte[i]) if teinte is not None else 0)
+        org = None
+        if avant_apres:
+            org = cv2.resize(cur, (ws, hs), interpolation=cv2.INTER_CUBIC)
+            cv2.putText(org, "AVANT", (30, 70), cv2.FONT_HERSHEY_SIMPLEX, 2, (255, 255, 255), 4)
+        return f, org
 
     def ecrire(img, q):
         if avant_apres:
             img = np.hstack([originaux[q], _etiquette(img)])
-        sortie_v.ecrire(img, q)
+        ecriture.ecrire(img, q)
 
-    for q in range(s, N):
-        cur = obtenir(q)
-        if cur is None:
-            if q < N - 5:        # sinon on livrerait un film incomplet sans prevenir
-                raise RuntimeError(f"La lecture de la vidéo s'est arrêtée à l'image {q} sur {N}.")
-            break
-        # fenetre de 2R+1 images, jamais a travers une coupe (q in cp : coupe entre q-1 et q)
-        avant, apres = [], []
-        for d in range(1, R + 1):
-            if (q - d + 1) in cp:
-                break
-            avant.append(obtenir(q - d))
-        for d in range(1, R + 1):
-            if (q + d) in cp:
-                break
-            apres.append(obtenir(q + d))
-        prev = avant[0] if avant else None
-        nxt = apres[0] if apres else None
-        loin = [(d + 1, v) for d, v in enumerate(avant) if d >= 1] + \
-               [(d + 1, v) for d, v in enumerate(apres) if d >= 1]
-        i = int(g[q])
-        f = net.traiter(prev, cur, nxt, loin=loin)
-        f = rendre_image(f, i, an, opt, ws, hs, int(teinte[i]) if teinte is not None else 0)
+    def sortir(q, tache):
+        f, org = tache.result()
         if avant_apres:
-            org = cv2.resize(cur, (ws, hs), interpolation=cv2.INTER_CUBIC)
-            cv2.putText(org, "AVANT", (30, 70), cv2.FONT_HERSHEY_SIMPLEX, 2, (255, 255, 255), 4)
             originaux[q] = org
             originaux.pop(q - 3, None)
         if interp is None:
@@ -1074,13 +1182,33 @@ def _rendre_tout(path, an, opt, g, P, ws, hs, sortie_v, teinte, progres, avant_a
         else:
             for img, qj in interp.pousser(f, coupe=q in cp):
                 ecrire(img, qj)
-        for k in [k for k in cache if k < q - R]:
-            del cache[k]
-        if progres and q % 10 == 0:
-            progres("Restauration", q / N)
-    if interp is not None:
-        for img, qj in interp.finir():
-            ecrire(img, qj)
+
+    fils = max(2, min(8, (os.cpu_count() or 4) // 2))
+    flots = ThreadPoolExecutor(fils)
+    finitions = ThreadPoolExecutor(max(2, fils // 2))
+    ecriture = _Ecriture(sortie_v)
+    avance = _Avance(_fenetres(path, an, g, cp, s, net, flots), 3)
+    en_cours = []           # [(q, tache de finition)], dans l'ordre
+    propre = False
+    try:
+        for q, cur, proches, loin in avance:
+            brut = net.traiter(cur, proches, loin)
+            en_cours.append((q, finitions.submit(finir_image, brut, not proches and not loin, cur, q)))
+            while en_cours and (len(en_cours) > 4 or en_cours[0][1].done()):
+                sortir(*en_cours.pop(0))
+            if progres and q % 10 == 0:
+                progres("Restauration", q / N)
+        for x in en_cours:
+            sortir(*x)
+        if interp is not None:
+            for img, qj in interp.finir():
+                ecrire(img, qj)
+        propre = True
+    finally:
+        avance.fermer()
+        flots.shutdown(cancel_futures=True)
+        finitions.shutdown(cancel_futures=True)
+        ecriture.fermer(abandon=not propre)
 
 
 def _lire_gardees(path, offset, g, p0):

@@ -11,7 +11,7 @@ using System.Text;
 
 class Installeur
 {
-    const string VERSION = "1.0";
+    const string VERSION = "1.1";
     const string UV = "https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-pc-windows-msvc.zip";
     const string FFMPEG = "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip";
     const string FFMPEG_SHA256 = "b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd";
