@@ -13,7 +13,7 @@ import threading
 import time
 import traceback
 import tkinter as tk
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from tkinter import filedialog, messagebox, ttk
 
 from PIL import Image, ImageTk
@@ -32,7 +32,6 @@ ICI = os.path.dirname(os.path.abspath(__file__))
 DOSSIER_DEFAUT = os.path.expanduser(r"~\Videos")
 REGLAGES = os.path.join(moteur.dossier_app(), "reglages.json")
 LISTE = os.path.join(moteur.dossier_app(), "file.json")
-JOURNAL = os.path.join(moteur.dossier_app(), "journal.txt")
 SANS_FENETRE = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 ATTENTE, EN_COURS, TERMINE, ERREUR, ARRETE = "En attente", "En cours", "Terminé", "Erreur", "Arrêté"
@@ -57,12 +56,7 @@ def _ecrire_json(f, d):
     os.replace(tmp, f)
 
 
-def journal(txt):
-    try:
-        with open(JOURNAL, "a", encoding="utf-8") as fh:
-            fh.write(time.strftime("%Y-%m-%d %H:%M:%S ") + txt + "\n")
-    except OSError:
-        pass
+journal = moteur.journal
 
 
 def sortie_de(src):
@@ -269,8 +263,16 @@ class Fenetre(_Racine):
         except OSError:
             pass
 
+    def report_callback_exception(self, *exc):
+        """Sans console (pythonw), une erreur de la fenetre passerait inapercue."""
+        journal("Fenêtre : " + "".join(traceback.format_exception(*exc)))
+
+    def film(self, src):
+        return next((it for it in self.items
+                     if os.path.normcase(it["src"]) == os.path.normcase(src)), None)
+
     def _inserer(self, src, etat=ATTENTE):
-        if any(it["src"] == src for it in self.items):
+        if self.film(src):
             return
         self.items.append({"src": src, "etat": etat})
         self.arbre.insert("", "end", iid=src, text=os.path.basename(src), values=(etat,))
@@ -287,19 +289,33 @@ class Fenetre(_Racine):
         if ps:
             self._ajouter_fichiers(ps)
 
-    def _ajouter_fichiers(self, ps):
+    def _ajouter_fichiers(self, ps, du_dossier=False):
         ajoutes = []
         for p in ps:
             p = os.path.normpath(p)
             if os.path.isdir(p):   # un dossier depose : ses videos
+                try:
+                    noms = sorted(os.listdir(p))
+                except OSError:
+                    continue
                 ajoutes += self._ajouter_fichiers(
-                    [os.path.join(p, n) for n in sorted(os.listdir(p))
-                     if n.lower().endswith(VIDEOS)]) or []
+                    [os.path.join(p, n) for n in noms if n.lower().endswith(VIDEOS)], True)
                 continue
             n = os.path.basename(p)
             if not os.path.isfile(p) or " - Restauré" in n or " - Aperçu" in n:
                 continue
-            self._inserer(p)
+            it = self.film(p)
+            if it is None:
+                # liste en marche : elle prendra ce film sans repasser par « Déjà restauré »
+                if self.en_liste and not self._refaire(p):
+                    continue
+                self._inserer(p)
+            else:                      # deja dans la liste : le remettre en attente
+                p = it["src"]
+                if not du_dossier and it["etat"] not in (ATTENTE, EN_COURS) \
+                        and not (self.en_liste and not self._refaire(p)):
+                    it["etat"] = ATTENTE
+                    self.rafraichir()
             ajoutes.append(p)
         if ajoutes:
             self.dossier = os.path.dirname(ajoutes[0])
@@ -309,10 +325,15 @@ class Fenetre(_Racine):
             self.arbre.see(ajoutes[-1])
         return ajoutes
 
+    def _refaire(self, src):
+        return not os.path.exists(sortie_de(src)) or messagebox.askyesno(
+            "Déjà restauré", f"{os.path.basename(src)} a déjà une version restaurée.\n"
+                             "La refaire (le fichier sera remplacé) ?")
+
     def _deposer(self, e):
         ps = [p for p in self.tk.splitlist(e.data)
               if os.path.isdir(p) or p.lower().endswith(VIDEOS)]
-        if not self._ajouter_fichiers(ps):
+        if not ps or not self._ajouter_fichiers(ps):
             self.etat.config(text="Seules les vidéos (mp4, mov, avi, mkv…) peuvent être ajoutées.")
         return e.action
 
@@ -355,7 +376,11 @@ class Fenetre(_Racine):
         try:
             fps, n, w, h = moteur.infos(src)
             self.duree = n / fps
-            self.info.config(text=f"{os.path.basename(src)} : {w}×{h}, {fps:g} images/s, {mmss(self.duree)}")
+            it = self.film(src)
+            if it and it["etat"] == ERREUR and it.get("msg"):
+                self.info.config(text="Erreur : " + it["msg"][:110])
+            else:
+                self.info.config(text=f"{os.path.basename(src)} : {w}×{h}, {fps:g} images/s, {mmss(self.duree)}")
             self.curseur.config(to=max(self.duree - 10, 0.1))
             self.pos.set(min(self.pos.get(), max(self.duree - 10, 0)) if self.pos.get() else
                          max(0.0, self.duree / 3 - 5))
@@ -411,7 +436,8 @@ class Fenetre(_Racine):
         t = float(self.pos.get())
         opt = self.options(debut=t, duree=10)
         opt.teintes = sorted(moteur.lire_teintes(src).items()) or None
-        sortie = os.path.splitext(src)[0] + " - Aperçu.mp4"
+        sortie = moteur.nom_libre(os.path.splitext(src)[0] + " - Aperçu.mp4")
+        provisoire = not moteur.analyse_en_cache(src)
         self.debut_travail()
         self.etat.config(text=f"Aperçu à {mmss(t)}…")
 
@@ -419,7 +445,7 @@ class Fenetre(_Racine):
             rester_eveille(True)
             try:
                 moteur.restaurer(src, sortie, opt, self.progres, avant_apres=True)
-                self.msgs.put(("apercu_fini", sortie))
+                self.msgs.put(("apercu_fini", sortie, provisoire))
             except Annule:
                 self.msgs.put(("apercu_annule",))
             except Exception as e:
@@ -454,7 +480,10 @@ class Fenetre(_Racine):
             try:
                 an = moteur.analyse(src, moteur.Options(), cb)
                 if quoi == "planche":
-                    fichiers = moteur.planche_scenes(src, an, opt)
+                    # le fichier des chapitres suit le film deja restaure : ne pas l'ecraser
+                    json_f = os.path.splitext(src)[0] + " - Scènes.json"
+                    fichiers = moteur.planche_scenes(src, an, opt, chapitres=not (
+                        os.path.exists(json_f) and os.path.exists(sortie_de(src))))
                     self.msgs.put(("planche", fichiers))
                 else:
                     self.msgs.put(("teintes", src, an, opt))
@@ -533,10 +562,9 @@ class Fenetre(_Racine):
                 src = it["src"]
                 it["etat"] = EN_COURS
                 self.msgs.put(("film", src))
-                opt = moteur.Options(**self.opts_liste)
-                opt.debut, opt.duree = 0.0, None
-                opt.teintes = sorted(moteur.lire_teintes(src).items()) or None
                 try:
+                    opt = replace(moteur.options_depuis(self.opts_liste), debut=0.0, duree=None,
+                                  teintes=sorted(moteur.lire_teintes(src).items()) or None)
                     deja = moteur.avancement_partiel(src, sortie_de(src), opt)
                     if deja:
                         journal(f"Reprise de {src} à {deja * 100:.0f} %")
@@ -547,7 +575,7 @@ class Fenetre(_Racine):
                     it["etat"] = ARRETE
                     break
                 except Exception as e:
-                    it["etat"] = ERREUR
+                    it["etat"], it["msg"] = ERREUR, str(e)
                     journal(f"Erreur sur {src} : {traceback.format_exc()}")
                     self.msgs.put(("erreur_film", src, str(e)))
                 self.msgs.put(("maj",))
@@ -644,7 +672,12 @@ class Fenetre(_Racine):
                 getattr(self, "_m_" + m[0])(*m[1:])
         except queue.Empty:
             pass
-        self.after(150, self.ecouter)
+        except Exception:                # une erreur d'affichage ne doit pas figer la fenetre
+            journal(f"Fenêtre : {traceback.format_exc()}")
+        try:
+            self.after(150, self.ecouter)
+        except tk.TclError:              # fenetre fermee entre-temps
+            pass
 
     def _m_progres(self, etape, x):
         if self.pause:
@@ -686,10 +719,11 @@ class Fenetre(_Racine):
         self.etat.config(text="Erreur.")
         messagebox.showerror("Erreur", txt)
 
-    def _m_apercu_fini(self, sortie):
+    def _m_apercu_fini(self, sortie, provisoire=False):
         self.fin_travail()
         self.barre["value"] = 1.0
-        self.etat.config(text=f"Aperçu prêt : {os.path.basename(sortie)}")
+        self.etat.config(text=f"Aperçu prêt : {os.path.basename(sortie)}"
+                              + (" (cadrage provisoire : film pas encore analysé)" if provisoire else ""))
         try:
             os.startfile(sortie)
         except OSError:
@@ -802,9 +836,41 @@ class FenetreTeintes(tk.Toplevel):
             self.dessiner(d)
 
     def enregistrer(self):
+        avant = moteur.lire_teintes(self.src)
         moteur.ecrire_teintes(self.src, self.valeurs)
+        change = avant != moteur.lire_teintes(self.src)
+        parent = self.master
         self.destroy()
+        it = parent.film(self.src)
+        if change and it and it["etat"] == TERMINE and messagebox.askyesno(
+                "Teintes", "Ce film est déjà restauré : les nouvelles teintes n'y seront que s'il "
+                           "est refait.\nLe remettre en attente ?"):
+            it["etat"] = ATTENTE
+            parent.rafraichir()
+            parent.enregistrer_liste()
+
+
+def deja_ouvert():
+    """Deux fenetres travailleraient sur la meme liste et les memes fichiers : on n'en garde
+    qu'une, ramenee devant. Le verrou disparait tout seul avec le programme."""
+    try:
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.CreateMutexW.restype = ctypes.c_void_p
+        deja_ouvert.verrou = k.CreateMutexW(None, False, "RestaurationSuper8")
+        if ctypes.get_last_error() != 183:      # ERROR_ALREADY_EXISTS
+            return False
+        u = ctypes.windll.user32
+        u.FindWindowW.restype = ctypes.c_void_p
+        h = u.FindWindowW(None, "Restauration Super 8")
+        if h:
+            u.ShowWindow(ctypes.c_void_p(h), 9)
+            u.SetForegroundWindow(ctypes.c_void_p(h))
+        return True
+    except Exception:
+        return False
 
 
 if __name__ == "__main__":
+    if deja_ouvert():
+        sys.exit(0)
     Fenetre(reprendre="--reprendre" in sys.argv).mainloop()

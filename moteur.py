@@ -12,8 +12,6 @@ Le film complet est encode en morceaux d'environ 3 minutes dans un dossier
 restauration reprend au dernier morceau termine. A la fin, les morceaux sont
 assembles sans reencodage.
 """
-import bisect
-import glob
 import hashlib
 import json
 import os
@@ -21,14 +19,17 @@ import pickle
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
-from dataclasses import asdict, dataclass, field
+import time
+import traceback
+from dataclasses import asdict, dataclass, field, fields, replace
 
 import cv2
 import numpy as np
 
 VERSION_ANALYSE = 9
-VERSION_RENDU = 5
+VERSION_RENDU = 6
 
 # Les noms sont ceux affiches dans la fenetre (hauteur de sortie, None = originale).
 RESOLUTIONS = {
@@ -45,6 +46,8 @@ FORMATS = {
     "Compacte H.265 (petit fichier)": ["-c:v", "libx265", "-preset", "medium", "-crf", "20",
                                        "-x265-params", "log-level=error", "-tag:v", "hvc1"],
 }
+# Poids du fichier de sortie, en bits par pixel et par image source (mesure sur les 8 films : 0,35 a 0,5)
+POIDS = {"Qualité maximale (gros fichier)": 1.2, "Compacte": 0.3, "Compacte H.265 (petit fichier)": 0.25}
 DUREE_MORCEAU = 180   # secondes de film source par morceau
 
 
@@ -80,6 +83,12 @@ class Analyse:
     scenes: list = None                        # [{"debut": i, "img": i, "jpeg": bytes}] (indices relatifs)
 
 
+def options_depuis(d):
+    """Options relues d'un fichier : un champ inconnu (autre version du logiciel) est ignore."""
+    connus = {f.name for f in fields(Options)}
+    return Options(**{k: v for k, v in (d or {}).items() if k in connus})
+
+
 def _ffmpeg():
     return "ffmpeg"
 
@@ -92,6 +101,28 @@ def dossier_app(*sous):
     d = os.path.join(base, "Super8", *sous)
     os.makedirs(d, exist_ok=True)
     return d
+
+
+def journal(txt):
+    try:
+        with open(os.path.join(dossier_app(), "journal.txt"), "a", encoding="utf-8") as fh:
+            fh.write(time.strftime("%Y-%m-%d %H:%M:%S ") + txt + "\n")
+    except OSError:
+        pass
+
+
+def nom_libre(sortie):
+    """sortie, ou « sortie (2) »… si le fichier existant est ouvert dans un lecteur video."""
+    base, ext = os.path.splitext(sortie)
+    for k in range(1, 20):
+        f = sortie if k == 1 else f"{base} ({k}){ext}"
+        try:
+            if os.path.exists(f):
+                os.rename(f, f)          # refuse par Windows si le fichier est ouvert
+            return f
+        except OSError:
+            continue
+    return sortie
 
 
 def _lire(path, debut_img, n_max):
@@ -273,6 +304,8 @@ def analyser(path, opt: Options, progres=None):
     n = n_total - offset
     if opt.duree:
         n = min(n, int(opt.duree * fps))
+    if n <= 0 or w <= 0 or h <= 0:
+        raise RuntimeError("Impossible de lire cette vidéo (fichier abîmé ou format inconnu).")
     sw = 480
     sh = int(h * sw / w)
     win = cv2.createHanningWindow((sw, sh), cv2.CV_32F)
@@ -331,6 +364,10 @@ def analyser(path, opt: Options, progres=None):
             progres("Analyse", i / n)
     if attente is not None and petit_prev is not None:
         vign[attente] = (k - 1, _jpeg(petit_prev))
+    # lecture interrompue (disque debranche, fichier tronque) : surtout ne pas garder en
+    # cache l'analyse d'un bout de film, il serait ensuite restaure incomplet sans un mot
+    if k < n * 0.98 - 5:
+        raise RuntimeError(f"La lecture de la vidéo s'est arrêtée à l'image {k} sur {n}.")
     n = k
     dep, stats, lum, lm = dep[:n], stats[:n], lum[:n], lm[:n]
     b_haut, b_bas = b_haut[:n], b_bas[:n]
@@ -456,15 +493,19 @@ def _cle_source(path):
 def analyse(path, opt: Options, progres=None):
     """Analyse du film ; celle du film complet est gardee en cache."""
     complet = opt.debut == 0 and not opt.duree
-    if not complet:
-        return analyser(path, opt, progres)
-    cle = hashlib.sha1(f"{VERSION_ANALYSE}|{_cle_source(path)}".encode()).hexdigest()[:20]
-    fichier = os.path.join(dossier_app("analyses"), cle + ".pkl")
+    fichier = _fichier_analyse(path)
     try:
         with open(fichier, "rb") as fh:
-            return pickle.load(fh)
+            an = pickle.load(fh)
     except Exception:
-        pass
+        an = None
+    if not complet:
+        # apercu : un extrait de l'analyse du film donne le meme cadrage, les memes couleurs
+        # et les memes teintes que le film fini
+        ext = _extrait(an, opt) if an is not None else None
+        return ext if ext is not None else analyser(path, opt, progres)
+    if an is not None:
+        return an
     an = analyser(path, opt, progres)
     tmp = f"{fichier}.{os.getpid()}_{threading.get_ident()}.tmp"
     try:
@@ -476,10 +517,27 @@ def analyse(path, opt: Options, progres=None):
     return an
 
 
+def _fichier_analyse(path):
+    cle = hashlib.sha1(f"{VERSION_ANALYSE}|{_cle_source(path)}".encode()).hexdigest()[:20]
+    return os.path.join(dossier_app("analyses"), cle + ".pkl")
+
+
+def _extrait(an: Analyse, opt: Options):
+    """Partie de l'analyse du film complet qui couvre l'apercu (None si hors du film)."""
+    a = int(round(opt.debut * an.fps))
+    b = min(an.n, a + int(opt.duree * an.fps)) if opt.duree else an.n
+    if b <= a:
+        return None
+    return replace(an, n=b - a, offset=an.offset + a,
+                   coupes={0} | {c - a for c in an.coupes if a < c < b},
+                   correction=an.correction[a:b], lut=an.lut[a:b], gain=an.gain[a:b],
+                   rebut=an.rebut[a:b],
+                   scenes=[{**s, "debut": s["debut"] - a, "img": s["img"] - a} for s in an.scenes])
+
+
 def analyse_en_cache(path):
     """True si l'analyse du film complet est deja faite."""
-    cle = hashlib.sha1(f"{VERSION_ANALYSE}|{_cle_source(path)}".encode()).hexdigest()[:20]
-    return os.path.exists(os.path.join(dossier_app("analyses"), cle + ".pkl"))
+    return os.path.exists(_fichier_analyse(path))
 
 
 # ---------------------------------------------------------------- teintes
@@ -512,15 +570,16 @@ def _lut_teinte(v):
 
 
 def _teinte_par_image(an: Analyse, teintes):
-    """Valeur de teinte de chaque image analysee (la scene qui la contient)."""
+    """Valeur de teinte de chaque image analysee. Seules les scenes reglees figurent dans
+    teintes : la teinte s'arrete donc a la fin de SA scene (an.scenes), pas a la suivante reglee."""
     if not teintes:
         return None
-    debuts = sorted(int(d) for d, _ in teintes)
     val = {int(d): int(v) for d, v in teintes}
+    debuts = [s["debut"] for s in an.scenes or []]
     out = np.zeros(an.n, np.int8)
-    for i in range(an.n):
-        p = bisect.bisect_right(debuts, i + an.offset) - 1
-        out[i] = val[debuts[max(p, 0)]]
+    for a, b in zip(debuts, debuts[1:] + [an.n]):
+        if b > 0:
+            out[max(a, 0):b] = val.get(a + an.offset, 0)
     return out if out.any() else None
 
 
@@ -743,29 +802,60 @@ def _cmd_encodage(W, H, fps_out, opt, sortie, faststart=False):
     return cmd + [sortie]
 
 
+class _Encodeur:
+    """ffmpeg qui recoit les images ; en cas d'echec, son message est montre (disque plein…)."""
+
+    def __init__(self, cmd):
+        self.err = tempfile.TemporaryFile()
+        self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=self.err,
+                                  creationflags=_SANS_FENETRE)
+
+    def _echec(self):
+        self.p.wait()
+        self.err.seek(0)
+        txt = self.err.read().decode("utf-8", "replace").strip()[-400:]
+        return RuntimeError("L'encodage de la vidéo a échoué." + (" " + txt if txt else ""))
+
+    def ecrire(self, img):
+        try:
+            self.p.stdin.write(img.tobytes())
+        except OSError:                  # ffmpeg s'est arrete
+            raise self._echec() from None
+
+    def fermer(self):
+        try:
+            self.p.stdin.close()
+        except OSError:
+            pass
+        if self.p.wait() != 0:
+            raise self._echec()
+        self.err.close()
+
+    def tuer(self):
+        self.p.kill()
+        try:
+            self.p.stdin.close()
+        except OSError:
+            pass
+        self.p.wait()
+        self.err.close()
+
+
 class _Fichier:
     """Sortie dans un seul fichier (apercu)."""
 
     def __init__(self, cmd, sortie):
         self.sortie = sortie
-        self.enc = subprocess.Popen(cmd, stdin=subprocess.PIPE, creationflags=_SANS_FENETRE)
+        self.enc = _Encodeur(cmd)
 
     def ecrire(self, img, q):
-        self.enc.stdin.write(img.tobytes())
+        self.enc.ecrire(img)
 
     def finir(self):
-        self.enc.stdin.close()
-        self.enc.wait()
-        if self.enc.returncode != 0:
-            raise RuntimeError("L'encodage de la vidéo a échoué.")
+        self.enc.fermer()
 
     def annuler(self):
-        try:
-            self.enc.stdin.close()
-        except OSError:
-            pass
-        self.enc.kill()
-        self.enc.wait()
+        self.enc.tuer()
         try:
             os.remove(self.sortie)
         except OSError:
@@ -791,17 +881,13 @@ class _Morceaux:
         if num != self.num:
             self._fermer()
             self.num = num
-            self.enc = subprocess.Popen(self.cmd_fn(self._nom(num, True)), stdin=subprocess.PIPE,
-                                        creationflags=_SANS_FENETRE)
-        self.enc.stdin.write(img.tobytes())
+            self.enc = _Encodeur(self.cmd_fn(self._nom(num, True)))
+        self.enc.ecrire(img)
 
     def _fermer(self):
         if self.enc is None:
             return
-        self.enc.stdin.close()
-        self.enc.wait()
-        if self.enc.returncode != 0:
-            raise RuntimeError("L'encodage de la vidéo a échoué.")
+        self.enc.fermer()
         os.replace(self._nom(self.num, True), self._nom(self.num))
         self.enc = None
 
@@ -810,12 +896,7 @@ class _Morceaux:
 
     def annuler(self):
         if self.enc is not None:
-            try:
-                self.enc.stdin.close()
-            except OSError:
-                pass
-            self.enc.kill()
-            self.enc.wait()
+            self.enc.tuer()
             try:
                 os.remove(self._nom(self.num, True))
             except OSError:
@@ -857,6 +938,17 @@ def avancement_partiel(path, sortie, opt: Options):
         return None
 
 
+def _verifier_place(dossier, W, H, n_restant, n_total, opt: Options):
+    """Morceaux restants + assemblage final : mieux vaut refuser tout de suite que
+    s'arreter en pleine nuit sur un disque plein."""
+    octets = W * H * POIDS.get(opt.format, 0.5) / 8
+    besoin = (n_restant + n_total) * octets
+    libre = shutil.disk_usage(dossier).free
+    if libre < besoin:
+        raise RuntimeError(f"Pas assez de place sur le disque : environ {besoin / 1e9:.0f} Go "
+                           f"nécessaires, {libre / 1e9:.0f} Go libres.")
+
+
 def restaurer(path, sortie, opt: Options, progres=None, avant_apres=False):
     an = analyse(path, opt, progres)
     ws, hs = taille_sortie(an, opt)
@@ -889,16 +981,18 @@ def restaurer(path, sortie, opt: Options, progres=None, avant_apres=False):
     except Exception:
         etat = {}
     if etat.get("cle") != cle or etat.get("taille") != taille:
-        for f in glob.glob(os.path.join(d, "*")):
-            os.remove(f)
+        for f in os.listdir(d):          # (pas glob : un nom de film avec [ ] le tromperait)
+            os.remove(os.path.join(d, f))
         with open(etat_f, "w", encoding="utf-8") as fh:
             json.dump({"cle": cle, "taille": taille, "source": path}, fh)
-    for f in glob.glob(os.path.join(d, "*.encours.mp4")):
-        os.remove(f)
+    for f in os.listdir(d):
+        if f.endswith(".encours.mp4"):
+            os.remove(os.path.join(d, f))
     faits = _morceaux_faits(d)
     suivant = faits[-1] + 1 if faits else 0
     P = int(np.searchsorted(g, suivant * taille))       # premiere position a encoder
 
+    _verifier_place(d, ws, hs, len(g) - P, len(g), opt)
     if P < len(g):
         sortie_v = _Morceaux(d, g, taille, P,
                              lambda f: _cmd_encodage(ws, hs, fps_out, opt, f))
@@ -925,12 +1019,16 @@ def restaurer(path, sortie, opt: Options, progres=None, avant_apres=False):
     r = subprocess.run(cmd, creationflags=_SANS_FENETRE, capture_output=True, text=True)
     if r.returncode != 0:
         raise RuntimeError("L'assemblage des morceaux a échoué : " + (r.stderr or "")[-400:])
-    os.replace(tmp, sortie)
+    try:
+        os.replace(tmp, sortie)
+    except PermissionError:
+        raise RuntimeError(f"« {os.path.basename(sortie)} » est ouvert dans un autre programme. "
+                           "Ferme-le puis relance la liste : seul l'assemblage sera refait.") from None
     shutil.rmtree(d, ignore_errors=True)
     try:
         planche_scenes(path, an, opt)
     except Exception:
-        pass
+        journal(f"Planche des scènes de {path} : {traceback.format_exc()}")
     if progres:
         progres("Terminé", 1.0)
     return sortie
@@ -975,6 +1073,8 @@ def _rendre_tout(path, an, opt, g, P, ws, hs, sortie_v, teinte, progres, avant_a
     for q in range(s, N):
         cur = obtenir(q)
         if cur is None:
+            if q < N - 5:        # sinon on livrerait un film incomplet sans prevenir
+                raise RuntimeError(f"La lecture de la vidéo s'est arrêtée à l'image {q} sur {N}.")
             break
         # fenetre de 2R+1 images, jamais a travers une coupe (q in cp : coupe entre q-1 et q)
         avant, apres = [], []
@@ -1039,9 +1139,11 @@ def _etiquette(img):
 
 # ---------------------------------------------------------------- planche des scenes
 
-def planche_scenes(path, an: Analyse, opt: Options, par_page=40):
+def planche_scenes(path, an: Analyse, opt: Options, par_page=40, chapitres=True):
     """Planche-contact des scenes, a cote du film : « <nom> - Scènes.jpg »
-    (plusieurs pages si besoin). Renvoie la liste des fichiers."""
+    (plusieurs pages si besoin). Renvoie la liste des fichiers.
+    chapitres=False : ne pas toucher au « - Scènes.json » (il decrit le film deja restaure,
+    dont les options peuvent differer de celles de la fenetre)."""
     from PIL import Image, ImageDraw, ImageFont
     fps_src = 18.0 if opt.vitesse_origine else an.fps
     g = _garde(an, opt)
@@ -1086,6 +1188,13 @@ def planche_scenes(path, an: Analyse, opt: Options, par_page=40):
                           "x": x, "y": y, "w": im.width, "h": im.height})
         feuille.save(f, quality=90)
         fichiers.append(f)
+    # pages en trop d'une planche precedente plus longue
+    motif = re.compile(re.escape(nom) + r" - Scènes( \(\d+\))?\.jpg")
+    for f in os.listdir(os.path.dirname(base) or "."):
+        if motif.fullmatch(f) and f not in {os.path.basename(x) for x in fichiers}:
+            os.remove(os.path.join(os.path.dirname(base), f))
+    if not chapitres:
+        return fichiers
     # Index lisible par le site Super 8 (chapitres) : temps exacts, en secondes du film restauré
     try:
         with open(f"{base} - Scènes.json", "w", encoding="utf-8") as fh:
