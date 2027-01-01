@@ -29,7 +29,7 @@ import cv2
 import numpy as np
 
 VERSION_ANALYSE = 9
-VERSION_RENDU = 6
+VERSION_RENDU = 7
 
 # Les noms sont ceux affiches dans la fenetre (hauteur de sortie, None = originale).
 RESOLUTIONS = {
@@ -592,10 +592,8 @@ class Nettoyeur:
     realignees par flot optique (ce qui bouge vraiment n'est pas pris pour une tache)."""
 
     def __init__(self, niveau):
-        import torch
-        import torch.nn.functional as F
-        self.torch, self.F = torch, F
-        self.dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        import calc
+        self.calc = calc
         self.niveau = niveau
         self.dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
         # fenetre longue : jusqu'a RAYON images de chaque cote (rayon reduit en Doux)
@@ -606,27 +604,11 @@ class Nettoyeur:
         self.accord = (14, 18, 22)[niveau]
         self.grain = (0.6, 0.85, 1.0)[niveau]
         self.tol = (5.0, 7.0, 9.0)[niveau]   # ecart lisse toléré avant de baisser le poids
-        self.grille = None
-
-    def _t(self, img):
-        return self.torch.from_numpy(img).to(self.dev).permute(2, 0, 1)[None].float()
 
     def _aligner(self, cur_small, voisin, voisin_small):
-        """Recale l'image voisine sur l'image courante (flot DIS a mi-resolution, warp GPU)."""
-        torch, F = self.torch, self.F
-        flow = self.dis.calc(cur_small, voisin_small, None)
-        _, _, h, w = voisin.shape
-        fl = torch.from_numpy(flow).to(self.dev).permute(2, 0, 1)[None]
-        fl = F.interpolate(fl, size=(h, w), mode="bilinear", align_corners=False)
-        fl[:, 0] *= w / flow.shape[1]
-        fl[:, 1] *= h / flow.shape[0]
-        if self.grille is None or self.grille.shape[1:3] != (h, w):
-            ys, xs = torch.meshgrid(torch.arange(h, device=self.dev, dtype=torch.float32),
-                                    torch.arange(w, device=self.dev, dtype=torch.float32), indexing="ij")
-            self.grille = torch.stack([xs, ys], -1)[None]
-        g = self.grille + fl.permute(0, 2, 3, 1)
-        g = torch.stack([g[..., 0] / (w - 1) * 2 - 1, g[..., 1] / (h - 1) * 2 - 1], -1)
-        return F.grid_sample(voisin, g, mode="bilinear", padding_mode="border", align_corners=True)
+        """Recale l'image voisine sur l'image courante (flot DIS a mi-resolution, calcul sur la carte)."""
+        flot = self.dis.calc(cur_small, voisin_small, None)
+        return self.calc.lancer("aligner", voisin=voisin, flot=flot.transpose(2, 0, 1)[None])
 
     @staticmethod
     def _petit(img):
@@ -637,59 +619,46 @@ class Nettoyeur:
         """loin : [(distance, image)] des images a 2..rayon de la courante (meme scene)."""
         if prev is None and nxt is None and not loin:
             return cur
-        torch, F = self.torch, self.F
-        with torch.no_grad():
-            cs = self._petit(cur)
-            c = self._t(cur)
-            vs = [self._aligner(cs, self._t(v), self._petit(v)) for v in (prev, nxt) if v is not None]
-            if len(vs) == 2:
-                p, q = vs
-                # tache = la meme zone differe beaucoup de l'image d'avant ET d'apres,
-                # alors que avant et apres sont d'accord entre eux
-                cl, pl, ql = c.mean(1), p.mean(1), q.mean(1)
-                accord = (pl - ql).abs() < self.accord
-                sombre = (torch.minimum(pl, ql) - cl) > self.seuil
-                clair = (cl - torch.maximum(pl, ql)) > self.seuil + 10
-                m = ((sombre | clair) & accord)[0].to(torch.uint8).cpu().numpy()
-                m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
-                # on ecarte les grandes zones : c'est un rate de flot, pas une poussiere
-                nb, lab, st, _ = cv2.connectedComponentsWithStats(m, connectivity=8)
-                gros = np.where(st[1:, cv2.CC_STAT_AREA] > 2500)[0] + 1
-                if len(gros):
-                    m[np.isin(lab, gros)] = 0
-                m = cv2.dilate(m, np.ones((5, 5), np.uint8))
-                mf = cv2.GaussianBlur(m.astype(np.float32), (5, 5), 0)
-                mf = torch.from_numpy(mf).to(self.dev)[None, None]
-                c = c * (1 - mf) + (p + q) / 2 * mf
-            # grain, 1re passe : moyenne avec les voisines immediates recalees.
-            # L'accord se juge sur l'ecart LISSE : le grain s'y annule, seul un vrai
-            # desaccord (mouvement mal suivi) fait baisser le poids. Rien n'est invente.
-            def poids_accord(v, ref):
-                d = (v - ref).mean(1, keepdim=True)
-                d = F.avg_pool2d(d, 7, stride=1, padding=3, count_include_pad=False).abs()
-                return (1 - (d - self.tol) / self.tol).clamp(0, 1)
+        calc = self.calc
+        cs = self._petit(cur)
+        c = calc.lancer("plan", img=cur)
+        vs = [self._aligner(cs, v, self._petit(v)) for v in (prev, nxt) if v is not None]
+        if len(vs) == 2:
+            p, q = vs
+            # tache = la meme zone differe beaucoup de l'image d'avant ET d'apres,
+            # alors que avant et apres sont d'accord entre eux
+            m = calc.lancer("taches", c=c, p=p, q=q, seuil=calc.nombre(self.seuil),
+                            accord=calc.nombre(self.accord)).numpy()
+            m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
+            # on ecarte les grandes zones : c'est un rate de flot, pas une poussiere
+            nb, lab, st, _ = cv2.connectedComponentsWithStats(m, connectivity=8)
+            gros = np.where(st[1:, cv2.CC_STAT_AREA] > 2500)[0] + 1
+            if len(gros):
+                m[np.isin(lab, gros)] = 0
+            m = cv2.dilate(m, np.ones((5, 5), np.uint8))
+            mf = cv2.GaussianBlur(m.astype(np.float32), (5, 5), 0)
+            c = calc.lancer("boucher", c=c, p=p, q=q, masque=mf)
 
-            acc = c.clone()
-            poids = torch.ones_like(c[:, :1])
-            for v in vs:
-                wgt = poids_accord(v, c) * self.grain
-                acc += v * wgt
-                poids += wgt
-            c = acc / poids
-            # 2e passe : fenetre longue (jusqu'a 9 images), les lointaines comptent moins ;
-            # un ecart local fort (poussiere sur la voisine) est ignore
-            vl = [(dist, self._aligner(cs, self._t(v), self._petit(v)))
-                  for dist, v in loin if v is not None and dist <= self.rayon]
-            if vl or vs:
-                acc = c.clone()
-                poids = torch.ones_like(c[:, :1])
-                for dist, v in [(1, v) for v in vs] + vl:
-                    wgt = poids_accord(v, c) * ((1.0 if dist <= 2 else 0.7) * self.long)
-                    wgt = wgt * ((v - c).mean(1, keepdim=True).abs() < 40).float()
-                    acc += v * wgt
-                    poids += wgt
-                c = acc / poids
-            out = c.clamp(0, 255).round().to(torch.uint8)[0].permute(1, 2, 0).contiguous().cpu().numpy()
+        # Moyenne ponderee : l'accord se juge sur l'ecart LISSE, le grain s'y annule, seul un
+        # vrai desaccord (mouvement mal suivi) fait baisser le poids. Rien n'est invente.
+        def moyenne(ref, voisines):
+            somme, poids = calc.lancer("depart", ref=ref)
+            tol = calc.nombre(self.tol)
+            for v, gain, limite in voisines:
+                somme, poids = calc.lancer("cumuler", somme=somme, poids=poids, v=v, ref=ref, tol=tol,
+                                           gain=calc.nombre(gain), limite=calc.nombre(limite))
+            return calc.lancer("moyenne", somme=somme, poids=poids)
+
+        # grain, 1re passe : moyenne avec les voisines immediates recalees
+        c = moyenne(c, [(v, self.grain, 1e9) for v in vs])
+        # 2e passe : fenetre longue (jusqu'a 9 images), les lointaines comptent moins ;
+        # un ecart local fort (poussiere sur la voisine) est ignore
+        vl = [(dist, self._aligner(cs, v, self._petit(v)))
+              for dist, v in loin if v is not None and dist <= self.rayon]
+        if vl or vs:
+            c = moyenne(c, [(v, (1.0 if dist <= 2 else 0.7) * self.long, 40)
+                            for dist, v in [(1, v) for v in vs] + vl])
+        out = calc.lancer("octets", c=c).numpy()
         # chroma lissee en suivant les contours de la luminance (la couleur du film
         # est plus granuleuse que sa luminance) ; la luminance n'est pas touchee
         lab = cv2.cvtColor(out, cv2.COLOR_BGR2LAB)
@@ -1220,33 +1189,21 @@ class Interpolateur:
 
     def __init__(self, fps_src, fps_out, w, h):
         import math
-        import torch
-        import torch.nn.functional as F
-        from rife.ifnet import IFNet, Head
-        self.torch, self.F = torch, F
-        self.dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        self.dtype = torch.half if self.dev.type == "cuda" else torch.float
+        import calc
+        self.calc = calc
         self.ratio = fps_src / fps_out          # avance dans la source par image de sortie
         self.k = 0                              # index de la prochaine image de sortie
         self.j = -1                             # position de la derniere image source recue
         scale = 1.0 if h <= 1440 else 0.5
+        self.modele = "rife_1" if scale == 1.0 else "rife_05"
         m = max(64, int(64 / scale))
         self.w, self.h = w, h
         self.pw, self.ph = math.ceil(w / m) * m, math.ceil(h / m) * m
-        sd = torch.load(os.path.join(os.path.dirname(__file__), "rife", "flownet_v4.25.pkl"),
-                        map_location="cpu")
-        sd = {k.replace("module.", ""): v for k, v in sd.items() if "module." in k}
-        self.net = IFNet(scale, False)
-        self.net.load_state_dict(sd, strict=False)
-        self.net.eval().to(self.dev, self.dtype)
-        self.enc = Head()
-        self.enc.load_state_dict({k.replace("encode.", ""): v for k, v in sd.items() if "encode." in k})
-        self.enc.eval().to(self.dev, self.dtype)
         pw, ph = self.pw, self.ph
-        self.div = torch.tensor([(pw - 1.0) / 2.0, (ph - 1.0) / 2.0], dtype=torch.float, device=self.dev)
-        gx = torch.linspace(-1.0, 1.0, pw, device=self.dev).view(1, 1, 1, pw).expand(-1, -1, ph, -1)
-        gy = torch.linspace(-1.0, 1.0, ph, device=self.dev).view(1, 1, ph, 1).expand(-1, -1, -1, pw)
-        self.grille = torch.cat([gx, gy], 1)
+        gx = np.broadcast_to(np.linspace(-1.0, 1.0, pw, dtype=np.float32), (ph, pw))
+        gy = np.broadcast_to(np.linspace(-1.0, 1.0, ph, dtype=np.float32)[:, None], (ph, pw))
+        self.grille = calc.envoyer(np.stack([gx, gy])[None])
+        self.div = calc.envoyer(np.array([(pw - 1.0) / 2.0, (ph - 1.0) / 2.0], np.float32))
         self.prec = None   # (image numpy, tenseur, features)
 
     def caler(self, s):
@@ -1260,37 +1217,33 @@ class Interpolateur:
         self.k = k
 
     def _prep(self, img):
-        t = self.torch.from_numpy(img).to(self.dev).permute(2, 0, 1)[None].to(self.dtype) / 255.0
-        t = self.F.pad(t, (0, self.pw - self.w, 0, self.ph - self.h))
-        return t, self.enc(t)
+        bord = cv2.copyMakeBorder(img, 0, self.ph - self.h, 0, self.pw - self.w, cv2.BORDER_CONSTANT)
+        return self.calc.lancer("rife_enc", img=bord)
 
     def _milieu(self, a, b, t):
-        ts = self.torch.full((1, 1, self.ph, self.pw), t, dtype=self.dtype, device=self.dev)
-        out = self.net(a[0], b[0], ts, self.div, self.grille, a[1], b[1])
-        out = (out[0, :, :self.h, :self.w].float() * 255.0).clamp(0, 255).round().to(self.torch.uint8)
-        return out.permute(1, 2, 0).contiguous().cpu().numpy()
+        out = self.calc.lancer(self.modele, a=a[0], b=b[0], t=self.calc.nombre(t, np.float16),
+                               div=self.div, grille=self.grille, fa=a[1], fb=b[1]).numpy()
+        return np.ascontiguousarray(out[:self.h, :self.w])
 
     def pousser(self, img, coupe=False):
         """Recoit l'image source suivante ; renvoie [(image, position source la plus proche)]."""
-        torch = self.torch
         sorties = []
-        with torch.inference_mode():
-            cur = self._prep(img)
-            self.j += 1
-            if self.prec is not None:
-                a_img, a_t, a_f = self.prec
-                while self.k * self.ratio < self.j:
-                    pos = self.k * self.ratio
-                    t = pos - (self.j - 1)
-                    if t < 1e-3:
-                        sorties.append((a_img, self.j - 1))
-                    elif coupe:
-                        sorties.append((a_img, self.j - 1) if t < 0.5 else (img, self.j))
-                    else:
-                        sorties.append((self._milieu((a_t, a_f), cur, t),
-                                        self.j - 1 if t < 0.5 else self.j))
-                    self.k += 1
-            self.prec = (img, cur[0], cur[1])
+        cur = self._prep(img)
+        self.j += 1
+        if self.prec is not None:
+            a_img, a_t, a_f = self.prec
+            while self.k * self.ratio < self.j:
+                pos = self.k * self.ratio
+                t = pos - (self.j - 1)
+                if t < 1e-3:
+                    sorties.append((a_img, self.j - 1))
+                elif coupe:
+                    sorties.append((a_img, self.j - 1) if t < 0.5 else (img, self.j))
+                else:
+                    sorties.append((self._milieu((a_t, a_f), cur, t),
+                                    self.j - 1 if t < 0.5 else self.j))
+                self.k += 1
+        self.prec = (img, cur[0], cur[1])
         return sorties
 
     def finir(self):

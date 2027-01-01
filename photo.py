@@ -3,6 +3,7 @@ grace aux images voisines recalees sur elle, en taille double. Rien n'est invent
 point est une moyenne de ce que la pellicule a vraiment enregistre.
 """
 import os
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 
 import cv2
@@ -24,71 +25,65 @@ def _fenetre(an, k):
     return a, b
 
 
+def _mediane(pile):
+    """Mediane (basse) de (n, h, w) sur n, par bandes et sur plusieurs coeurs."""
+    k, h = (len(pile) - 1) // 2, pile.shape[1]
+    with ThreadPoolExecutor(min(8, os.cpu_count() or 1)) as ex:
+        return np.concatenate(list(ex.map(
+            lambda y: np.partition(pile[:, y:y + 64], k, axis=0)[k], range(0, h, 64))))
+
+
 def _fusion(images, c):
     """Images de la fenetre, c = position de l'image choisie -> image BGR agrandie (uint8)."""
-    import torch
-    import torch.nn.functional as F
-    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
     gris = [cv2.cvtColor(i, cv2.COLOR_BGR2GRAY) for i in images]
     h, w = gris[c].shape
     H, W = h * ECHELLE, w * ECHELLE
+    xs = np.broadcast_to((np.arange(W, dtype=np.float32) + .5) / ECHELLE - .5, (H, W))
+    ys = np.broadcast_to(((np.arange(H, dtype=np.float32) + .5) / ECHELLE - .5)[:, None], (H, W))
 
-    def t(img):
-        return torch.from_numpy(img).to(dev).permute(2, 0, 1)[None].float()
+    def recaler(img, flot):
+        gx, gy = xs, ys
+        if flot is not None:
+            fl = cv2.resize(flot, (W, H), interpolation=cv2.INTER_LINEAR)
+            gx, gy = xs + fl[..., 0], ys + fl[..., 1]
+        dedans = (gx >= -.5) & (gx <= w - .5) & (gy >= -.5) & (gy <= h - .5)
+        return cv2.remap(img, np.ascontiguousarray(gx), np.ascontiguousarray(gy), cv2.INTER_CUBIC,
+                         borderMode=cv2.BORDER_REPLICATE), dedans
 
     def boite(x, r):
-        return F.avg_pool2d(x, 2 * r + 1, stride=1, padding=r, count_include_pad=False)
+        return cv2.blur(x, (2 * r + 1, 2 * r + 1), borderType=cv2.BORDER_REPLICATE)
 
-    with torch.no_grad():
-        ys, xs = torch.meshgrid((torch.arange(H, device=dev, dtype=torch.float32) + .5) / ECHELLE - .5,
-                                (torch.arange(W, device=dev, dtype=torch.float32) + .5) / ECHELLE - .5,
-                                indexing="ij")
+    def lum(img):
+        return img.mean(2, dtype=np.float32)
 
-        def recaler(img, flot):
-            gx, gy = xs, ys
-            if flot is not None:
-                fl = F.interpolate(torch.from_numpy(flot).to(dev).permute(2, 0, 1)[None], size=(H, W),
-                                   mode="bilinear", align_corners=False)[0]
-                gx, gy = xs + fl[0], ys + fl[1]
-            g = torch.stack([(gx + .5) / w * 2 - 1, (gy + .5) / h * 2 - 1], -1)[None]
-            dedans = (g.abs() <= 1).all(-1, keepdim=True).permute(0, 3, 1, 2)
-            return F.grid_sample(t(img), g, mode="bicubic", padding_mode="border",
-                                 align_corners=False), dedans
-
-        ref, _ = recaler(images[c], None)
-        vois = []                        # (image recalee, zone ou elle existe vraiment)
-        for k, (im, g) in enumerate(zip(images, gris)):
-            if k != c:
-                v, dedans = recaler(im, dis.calc(gris[c], g, None))
-                vois.append((v.half(), dedans))
-        if len(vois) >= 2:
-            # poussiere ou rayure : l'image choisie s'ecarte de la mediane, alors que
-            # les voisines sont d'accord entre elles
-            lum = torch.cat([v.mean(1, keepdim=True) for v, _ in vois]).float()
-            med = lum.median(0, keepdim=True).values
-            desaccord = (lum - med).abs().median(0, keepdim=True).values
-            bord = torch.stack([d for _, d in vois]).float().mean(0) > .9
-            ecart = boite((ref.mean(1, keepdim=True) - med).abs(), 1)
-            m = ((ecart > 16) & (boite(desaccord, 2) < 7) & bord).float()
-            m = boite(F.max_pool2d(m, 7, stride=1, padding=3), 2)
-            somme = torch.zeros_like(ref)
-            poids = torch.full_like(med, 1e-3)
-            for v, dedans in vois:
-                v = v.float()
-                p = ((v.mean(1, keepdim=True) - med).abs() < 14).float() * dedans + 1e-3
-                somme += v * p
-                poids += p
-            ref = ref * (1 - m) + somme / poids * m
-        acc, poids = ref.clone(), torch.ones_like(ref[:, :1])
-        for v, dedans in vois:
-            v = v.float()
-            d = (v - ref).mean(1, keepdim=True)
-            p = (1 - (boite(d, 7).abs() - 5) / 5).clamp(0, 1) * (d.abs() < 40).float() * dedans
-            acc += v * p
+    ref = recaler(images[c], None)[0].astype(np.float32)
+    vois = [recaler(im, dis.calc(gris[c], g, None))       # (image recalee, zone ou elle existe)
+            for k, (im, g) in enumerate(zip(images, gris)) if k != c]
+    if len(vois) >= 2:
+        # poussiere ou rayure : l'image choisie s'ecarte de la mediane, alors que
+        # les voisines sont d'accord entre elles
+        L = np.stack([lum(v) for v, _ in vois])
+        med = _mediane(L)
+        desaccord = _mediane(np.abs(L - med))
+        bord = np.mean([d for _, d in vois], axis=0, dtype=np.float32) > .9
+        ecart = boite(np.abs(lum(ref) - med), 1)
+        m = ((ecart > 16) & (boite(desaccord, 2) < 7) & bord).astype(np.float32)
+        m = boite(cv2.dilate(m, np.ones((7, 7), np.uint8)), 2)[..., None]
+        somme, poids = np.zeros_like(ref), np.full((H, W, 1), 1e-3, np.float32)
+        for (v, dedans), l in zip(vois, L):
+            p = ((np.abs(l - med) < 14) & dedans).astype(np.float32)[..., None] + 1e-3
+            somme += v * p
             poids += p
-        x = acc / poids
-        x = x.clamp(0, 255).round().to(torch.uint8)[0].permute(1, 2, 0).contiguous().cpu().numpy()
+        ref = ref * (1 - m) + somme / poids * m
+    acc, poids, lref = ref.copy(), np.ones((H, W, 1), np.float32), lum(ref)
+    for v, dedans in vois:
+        d = lum(v) - lref
+        p = np.clip(1 - (np.abs(boite(d, 7)) - 5) / 5, 0, 1) * ((np.abs(d) < 40) & dedans)
+        p = p.astype(np.float32)[..., None]
+        acc += v * p
+        poids += p
+    x = np.clip(np.rint(acc / poids), 0, 255).astype(np.uint8)
     # couleur lissee en suivant les contours (elle est plus granuleuse que la luminance).
     # Pas de renforcement de nettete : le scanner en a deja trop mis (liseres clairs).
     L, a, b = cv2.split(cv2.cvtColor(x, cv2.COLOR_BGR2LAB))

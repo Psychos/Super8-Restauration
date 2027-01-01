@@ -4,7 +4,7 @@ Composant inclus :
 - RIFE 4.25 (interpolation 60 images/s), Practical-RIFE, © hzwer — licence MIT.
 
 Composants téléchargés au premier lancement, chacun sous sa propre licence :
-uv (Apache-2.0 / MIT), Python (PSF), PyTorch (BSD), OpenCV (Apache-2.0), NumPy (BSD),
+uv (Apache-2.0 / MIT), Python (PSF), ONNX Runtime et DirectML (Microsoft), OpenCV (Apache-2.0), NumPy (BSD),
 Pillow (MIT-CMU), tkinterdnd2 (MIT), ffmpeg de gyan.dev (GPL v3).
 
 Licence MIT (RIFE) :

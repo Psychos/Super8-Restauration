@@ -84,8 +84,11 @@ def _ssh(hote, script):
 
 
 def _distant(hote, script):
-    r = subprocess.run(_ssh(hote, script), capture_output=True, stdin=subprocess.DEVNULL,
-                       creationflags=moteur._SANS_FENETRE)
+    try:
+        r = subprocess.run(_ssh(hote, script), capture_output=True, stdin=subprocess.DEVNULL,
+                           creationflags=moteur._SANS_FENETRE, timeout=120)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("Le serveur ne répond pas. Relance l'envoi : il reprendra où il en était.")
     if r.returncode != 0:
         raise RuntimeError("Le serveur a refusé : "
                            + (r.stderr.decode("utf-8", "replace").strip()[-300:] or "connexion impossible."))

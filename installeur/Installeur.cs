@@ -30,14 +30,10 @@ class Installeur
         {
             if (File.Exists(marque)) { Lancer(); return 0; }
 
-            bool nvidia = File.Exists(Path.Combine(Environment.SystemDirectory, "nvidia-smi.exe"));
             Console.WriteLine("Restauration Super 8 " + VERSION + " (logiciel gratuit)");
             Console.WriteLine();
             Console.WriteLine("Premier lancement : les composants vont être téléchargés depuis leurs sites officiels.");
-            Console.WriteLine(nvidia
-                ? "Carte NVIDIA détectée : environ 3 Go à télécharger, 7 Go sur le disque."
-                : "Aucune carte NVIDIA détectée : environ 500 Mo à télécharger.\n"
-                  + "Le logiciel fonctionnera, mais la restauration sera TRÈS lente.");
+            Console.WriteLine("Environ 300 Mo à télécharger, 1 Go sur le disque.");
             Console.WriteLine("Dossier : " + Racine);
             Console.WriteLine();
             Console.Write("Continuer ? (O/N) ");
@@ -45,7 +41,7 @@ class Installeur
             if (r != "o" && r != "oui") return 0;
 
             var d = new DriveInfo(Path.GetPathRoot(Racine));
-            double besoin = nvidia ? 12e9 : 3e9;
+            double besoin = 2e9;
             if (d.AvailableFreeSpace < besoin)
                 throw new Exception("Il faut environ " + besoin / 1e9 + " Go libres sur le disque " + d.Name);
 
@@ -62,9 +58,8 @@ class Installeur
             string python = Path.Combine(Env, @"Scripts\python.exe");
             if (!File.Exists(python)) Executer(uv, "venv --python 3.11 --python-preference only-managed \"" + Env + "\"");
 
-            Etape("3/4  Bibliothèques (l'étape la plus longue)");
+            Etape("3/4  Bibliothèques");
             string cible = "pip install --python \"" + python + "\" ";
-            Executer(uv, cible + "torch==2.11.0 --index-url https://download.pytorch.org/whl/" + (nvidia ? "cu128" : "cpu"));
             Executer(uv, cible + "-r \"" + Path.Combine(App, "requirements.txt") + "\"");
 
             Etape("4/4  ffmpeg (lecture et écriture des vidéos)");
