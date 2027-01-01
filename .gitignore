@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+# images et extraits de films de famille : jamais sur GitHub
+tests/
+*.mp4
+*.MP4
+*.jpg
+*.png
+# anciennes versions gardées à la main (l'historique git les remplace)
+*_backup.py
